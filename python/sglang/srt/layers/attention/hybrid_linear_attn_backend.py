@@ -80,6 +80,32 @@ _REPLAY_USE_PTX = torch.version.hip is None
 _FULL_CG_PREFILL_MODES = (ForwardMode.EXTEND, ForwardMode.MIXED)
 
 
+def _drain_gdn_conv_history(backend, *, layer_id=None, prefill_rows=None) -> None:
+    """Materialize deferred conv windows into conv_states before a non-verify forward."""
+    pool = getattr(backend, "state_pool", None)
+    if (
+        getattr(pool, "replayssm_conv_pending_step", None) is None
+        or pool.replayssm_is_kda
+        or getattr(backend, "is_draft_worker", False)
+    ):
+        return
+    if (
+        prefill_rows is None
+        and getattr(backend, "state_layer_indices", {}).get(layer_id, 0) != 0
+    ):
+        return
+    if prefill_rows is None:
+        units = backend.forward_metadata.request_units
+    else:
+        units = backend._request_ids.ids(prefill_rows)
+    if units is None:
+        raise RuntimeError("GDN conv drain requires resolved request units")
+    if units.numel() == 0:
+        return
+    slots = backend.forward_metadata.mamba_cache_indices[: len(units)]
+    pool.drain_pending_conv(units, slots)
+
+
 class MambaAttnBackendBase(AttentionBackend):
     supports_mis: bool = False
 
@@ -1897,6 +1923,9 @@ class HybridLinearAttnBackend(AttentionBackend):
             self.linear_attn_backend.refresh_prefill_graph_metadata(
                 capture_metadata, forward_batch
             )
+            _drain_gdn_conv_history(
+                self.linear_attn_backend, prefill_rows=forward_batch.req_pool_indices
+            )
         elif not forward_batch.forward_mode.is_draft_extend_v2():
             self.linear_attn_backend.init_forward_metadata(forward_batch)
 
@@ -1995,6 +2024,10 @@ class HybridLinearAttnBackend(AttentionBackend):
             return self.full_attn_backend.forward_decode(
                 q, k, v, layer, forward_batch, save_kv_cache, **kwargs
             )
+        _drain_gdn_conv_history(
+            self.linear_attn_backend,
+            layer_id=getattr(layer, "layer_id", kwargs.get("layer_id")),
+        )
         return self.linear_attn_backend.forward_decode(
             q=q,
             k=k,
@@ -2024,6 +2057,15 @@ class HybridLinearAttnBackend(AttentionBackend):
         if self._is_full_attn(layer, kwargs.get("layer_id")):
             return self.full_attn_backend.forward_extend(
                 q, k, v, layer, forward_batch, save_kv_cache, **kwargs
+            )
+        if (
+            not forward_batch.forward_mode.is_target_verify()
+            and getattr(self.linear_attn_backend, "prefill_graph_metadata", None)
+            is None
+        ):
+            _drain_gdn_conv_history(
+                self.linear_attn_backend,
+                layer_id=getattr(layer, "layer_id", kwargs.get("layer_id")),
             )
         return self.linear_attn_backend.forward_extend(
             q=q,
@@ -2218,6 +2260,14 @@ class HybridLinearAttnBackend(AttentionBackend):
                 replay_indices=state_slots.request_units[:request_number],
                 accept_lens=last_correct_step_indices + 1,
                 last_correct_step_indices=last_correct_step_indices,
+                **(
+                    mamba_pool.lazy_conv_commit_options(
+                        getattr(self.linear_attn_backend, "_model_runner", None),
+                        mamba_track_indices,
+                    )
+                    if hasattr(mamba_pool, "lazy_conv_commit_options")
+                    else {}
+                ),
                 fold_every_commit=True,
                 mamba_track_indices=mamba_track_indices,
                 mamba_steps_to_track=mamba_steps_to_track,

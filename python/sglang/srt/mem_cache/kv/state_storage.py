@@ -216,6 +216,12 @@ class StateStorage:
         write_pos.index_fill_(0, indices, 0)
         self.pool.replayssm_cache_base.index_fill_(0, indices, 0)
         self.pool.replayssm_is_flush.index_fill_(0, indices, 0)
+        pending = getattr(self.pool, "replayssm_conv_pending_step", None)
+        if pending is not None:
+            pending.index_fill_(0, indices, -1)
+        pending_slot = getattr(self.pool, "replayssm_conv_pending_slot", None)
+        if pending_slot is not None:
+            pending_slot.index_fill_(0, indices, -1)
 
     def alloc_ping_pong_buffer(self, table, req: Req) -> bool:
         """Return False if slots are exhausted. Lazy mode starts with one slot
@@ -263,6 +269,9 @@ class StateStorage:
         it frees here, so an open free group holds them without a copy."""
         mamba_index = req.kv.mamba_pool_idx
         assert mamba_index is not None, "double free? mamba_index is None"
+        invalidate = getattr(self.pool, "invalidate_pending_conv_slots", None)
+        if invalidate is not None:
+            invalidate(mamba_index.unsqueeze(0))
         self.slots.free(mamba_index.unsqueeze(0), owned=True)
         req.kv.mamba_pool_idx = None
 
@@ -292,6 +301,12 @@ class StateStorage:
             req.kv.mamba_needs_clear = False
 
     def clear(self) -> None:
+        pending = getattr(self.pool, "replayssm_conv_pending_step", None)
+        if pending is not None:
+            pending.fill_(-1)
+        pending_slot = getattr(self.pool, "replayssm_conv_pending_slot", None)
+        if pending_slot is not None:
+            pending_slot.fill_(-1)
         self.slots.clear()
         self.short_conv_pool.clear()
         self.ngram_pool.clear()

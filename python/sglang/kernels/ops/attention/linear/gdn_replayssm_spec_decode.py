@@ -1876,6 +1876,43 @@ def commit_gdn_replayssm_circular(
     )
 
 
+@triton.jit
+def _commit_conv_step(pending, pending_slot, units, slots, steps, n, pad, su, ss, st):
+    i = tl.program_id(0) * 256 + tl.arange(0, 256)
+    unit = tl.load(units + i * su, i < n, -1)
+    slot = tl.load(slots + i * ss, i < n, pad)
+    valid = (unit >= 0) & (slot != pad)
+    step = -1 if steps is None else tl.load(steps + i * st, i < n, -1)
+    mask = valid if steps is None else valid & (step >= 0)
+    tl.store(pending + unit, step, mask)
+    if pending_slot is not None:
+        tl.store(pending_slot + unit, -1 if steps is None else slot, mask)
+
+
+def commit_conv_step(
+    pending: torch.Tensor,
+    units: torch.Tensor,
+    slots: torch.Tensor,
+    steps: torch.Tensor | None = None,
+    pad: int = -1,
+    pending_slot: torch.Tensor | None = None,
+) -> None:
+    """Update (or clear when ``steps is None``) each active request unit's pending conv offset."""
+    if len(slots):
+        _commit_conv_step[(triton.cdiv(len(slots), 256),)](
+            pending,
+            pending_slot,
+            units,
+            slots,
+            steps,
+            len(slots),
+            pad,
+            units.stride(0),
+            slots.stride(0),
+            steps.stride(0) if steps is not None else 0,
+        )
+
+
 def commit_gdn_replayssm_after_verify(
     *,
     spec_state,  # MambaPool.SpeculativeState (all layers)
@@ -1886,6 +1923,9 @@ def commit_gdn_replayssm_after_verify(
     replay_indices: torch.Tensor,  # [B] ring row: request row or request unit
     accept_lens: torch.Tensor,  # [B] committed verify positions, incl. the bonus
     last_correct_step_indices: torch.Tensor,  # [B] conv rollback step
+    conv_pending_step: torch.Tensor | None = None,
+    conv_pending_slot: torch.Tensor | None = None,
+    defer_conv: bool = True,
     fold_every_commit: bool,
     max_spec_len: int | None = None,  # needed only without fold_every_commit
     mamba_track_indices: torch.Tensor | None = None,
@@ -1936,6 +1976,20 @@ def commit_gdn_replayssm_after_verify(
         mamba_steps_to_track=mamba_steps_to_track,
         null_block_id=null_block_id,
     )
+    if conv_pending_step is not None:
+        defer = defer_conv and mamba_track_indices is None
+        steps = last_correct_step_indices if defer else None
+        commit_conv_step(
+            conv_pending_step,
+            replay_indices,
+            state_batch_indices,
+            steps,
+            null_block_id,
+            pending_slot=conv_pending_slot,
+        )
+        if defer:
+            return
+        src_indices_raw = replay_indices
     # Wide scatter programs: measured on the layout with a bf16 SSM state.
     # temporal: [..., HV, V, K]; replayssm_k: [..., H, ring, K].
     HV, V, K = spec_state.temporal.shape[-3:]

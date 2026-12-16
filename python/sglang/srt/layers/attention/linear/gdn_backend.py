@@ -20,6 +20,9 @@ from sglang.kernels.ops.mamba.gdn_prefill_track import (
     gdn_track_ssm_state,
 )
 from sglang.kernels.ops.mamba.kda_prefill_track import kda_track_ssm_state
+from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+    fused_conv_window_scatter_with_mask,
+)
 from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 from sglang.srt.environ import envs
 from sglang.srt.layers.attention.base_attn_backend import AttentionBackend
@@ -655,7 +658,7 @@ class GDNKernelDispatcher:
 
 
 # The CUDA verify conv is measured and prewarmed with this many draft tokens.
-_CUDA_VERIFY_CONV_DRAFT_TOKENS = 4
+_CUDA_VERIFY_CONV_DRAFT_TOKENS = (3, 4, 8)
 
 
 def _uses_cuda_verify_conv(
@@ -676,7 +679,7 @@ def _uses_cuda_verify_conv(
     HV, V, K = temporal_shape[-3:]
     H = (conv_dim - HV * V) // (2 * K)
     return (
-        draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
+        draft_token_num in _CUDA_VERIFY_CONV_DRAFT_TOKENS
         and state_dtype == torch.bfloat16
         and conv_dtype == torch.bfloat16
         and is_measured_gdn_layout(H=H, HV=HV, K=K, V=V)
@@ -807,19 +810,41 @@ class GDNAttnBackend(MambaAttnBackendBase):
         # _assert_lossless_verify_kernel).
         self._lossless_kernel_checked = False
         draft_token_num = get_spec().speculative_num_draft_tokens
-        self._verify_conv_cuda = _uses_cuda_verify_conv(
+        pool = self.state_pool
+        lazy_conv = (
+            envs.SGLANG_GDN_LAZY_CONV_COMMIT.get()
+            and not self.is_draft_worker
+            and not self.enable_unified_memory
+            and getattr(model_runner.server_args, "disable_radix_cache", None) is True
+            and pool.replayssm_spec_write_pos is not None
+            and not pool.replayssm_is_kda
+            and len(pool.mamba_cache.conv) == 1
+            and pool.mamba_cache.conv[0].dtype == torch.bfloat16
+            and self.conv_states_shape[-2] % 2 == 0
+            and is_cuda()
+            and torch.cuda.get_device_capability(model_runner.device)[0] >= 8
+            and draft_token_num in _CUDA_VERIFY_CONV_DRAFT_TOKENS
+        )
+        self._verify_conv_cuda = lazy_conv or _uses_cuda_verify_conv(
             draft_token_num=draft_token_num,
             conv_dim=self.conv_states_shape[-2],
-            temporal_shape=tuple(self.state_pool.mamba_cache.temporal.shape),
-            state_dtype=self.state_pool.mamba_cache.temporal.dtype,
-            conv_dtype=self.state_pool.mamba_cache.conv[0].dtype,
+            temporal_shape=tuple(pool.mamba_cache.temporal.shape),
+            state_dtype=pool.mamba_cache.temporal.dtype,
+            conv_dtype=pool.mamba_cache.conv[0].dtype,
         )
         if self._verify_conv_cuda:
             from sglang.kernels.ops.mamba.gdn_verify_conv import (
                 _jit_gdn_verify_conv_module,
+                gdn_verify_conv_window,
             )
 
             _jit_gdn_verify_conv_module(draft_token_num)
+            if lazy_conv:
+                window = gdn_verify_conv_window(
+                    pool.mamba_cache.intermediate_conv_window[0][0]
+                )
+                if window is not None and window.shape[2] == draft_token_num + 2:
+                    pool.enable_lazy_conv_commit()
         # The kernel's KernelSpec admits SM100 and SM103 only; other GPUs keep Triton.
         self._replayssm_verify_cuda = (
             envs.SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA.get()
@@ -1048,8 +1073,10 @@ class GDNAttnBackend(MambaAttnBackendBase):
         forward_batch: ForwardBatch,
         in_capture: bool = False,
     ):
-        # Graph replay must not reuse an eager batch's schedule.
+        # Graph replay must not reuse an eager batch's schedule or conv fallback.
         self.kernel_prefill_metadata = None
+        if getattr(self.state_pool, "replayssm_conv_pending_step", None) is not None:
+            self.state_pool.replayssm_conv_fallback_step = False
         super().init_forward_metadata_out_graph(forward_batch, in_capture=in_capture)
         self._init_target_verify_qkv_routing(forward_batch)
 
@@ -1716,10 +1743,27 @@ class GDNAttnBackend(MambaAttnBackendBase):
             batch_size = seq_len // forward_batch.spec_info.draft_token_num
             draft_token_num = forward_batch.spec_info.draft_token_num
             verify_conv_out = None
+            pending = getattr(mamba_pool, "replayssm_conv_pending_step", None)
+            if (
+                pending is not None
+                and self.state_layer_indices.get(layer.layer_id, 0) == 0
+            ):
+                mamba_pool.replayssm_conv_fallback_step = False
+            lazy = False
+            if pending is not None and forward_metadata.request_units is not None:
+                # Pin window rows to request units so inactive requests' windows stay live.
+                intermediate_state_indices = forward_metadata.request_units[:batch_size]
+                fixed = draft_token_num == intermediate_conv_window_cache.shape[1]
+                lazy = fixed and mamba_pool.lazy_conv_enabled(
+                    self._model_runner, forward_batch.mamba_track_indices
+                )
+            else:
+                pending = None
             # An adaptive worker can switch widths; other widths keep the Triton conv.
             if (
                 self._verify_conv_cuda
-                and draft_token_num == _CUDA_VERIFY_CONV_DRAFT_TOKENS
+                and draft_token_num in _CUDA_VERIFY_CONV_DRAFT_TOKENS
+                and (pending is None or lazy)
             ):
                 verify_conv_out = self._verify_conv_cuda_or_none(
                     layer=layer,
@@ -1730,10 +1774,22 @@ class GDNAttnBackend(MambaAttnBackendBase):
                     window_indices=intermediate_state_indices[:batch_size],
                     draft_token_num=draft_token_num,
                     retrieve_next_token=retrieve_next_token,
+                    pending_step=pending,
                 )
             if verify_conv_out is not None:
                 mixed_qkv = verify_conv_out
             else:
+                if pending is not None:
+                    if lazy:
+                        mamba_pool.replayssm_conv_fallback_step = True
+                    rows = intermediate_state_indices
+                    fused_conv_window_scatter_with_mask(
+                        conv_states[None],
+                        intermediate_conv_window_cache[None],
+                        cache_indices[:batch_size],
+                        pending[rows],
+                        rows,
+                    )
                 mixed_qkv_reshaped = mixed_qkv.view(
                     batch_size, draft_token_num, -1
                 ).transpose(1, 2)
@@ -1975,6 +2031,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
         window_indices: torch.Tensor,
         draft_token_num: int,
         retrieve_next_token: Optional[torch.Tensor],
+        pending_step: Optional[torch.Tensor] = None,
     ) -> Optional[torch.Tensor]:
         """The target-verify conv by the CUDA kernel, or None where it does not apply."""
         from sglang.kernels.ops.mamba.gdn_verify_conv import (
@@ -2005,6 +2062,7 @@ class GDNAttnBackend(MambaAttnBackendBase):
             conv_state_indices,
             window_indices,
             draft_token_num=draft_token_num,
+            pending_step=pending_step,
         )
 
     def _forward_extend_mis(

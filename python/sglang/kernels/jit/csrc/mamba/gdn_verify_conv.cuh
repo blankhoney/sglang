@@ -1,5 +1,5 @@
 /// \file gdn_verify_conv.cuh
-/// \brief GDN target verify: width-4 causal conv + SiLU over each request's kS (4 or 8) draft
+/// \brief GDN target verify: width-4 causal conv + SiLU over each request's kS (3, 4, or 8) draft
 ///        tokens, deduplicated conv window and all-accepted state (bit-identical to Triton).
 
 #include <sgl_kernel/tensor.h>
@@ -26,6 +26,7 @@ struct Params {
   uint32_t* out;          // bf16 pairs [rows * kS, dim / 2]
   const void* state_idx;  // [rows]
   const void* win_idx;    // [rows]
+  const int32_t* pending_step;
   int64_t s_x, s_out, s_state, s_win;
   int32_t pairs, pad_slot;
   bool si64, wi64;
@@ -51,6 +52,10 @@ SGL_DEVICE uint32_t pack(const uint32_t a, const uint32_t b) {
   return a | (b << 16);
 }
 
+SGL_DEVICE uint32_t half_at(const uint32_t* words, const int idx) {
+  return (words[idx >> 1] >> ((idx & 1) << 4)) & 0xffffu;
+}
+
 SGL_DEVICE float tap(const float x, const float w) {
   return lo(to_bf(x * w));
 }
@@ -61,7 +66,7 @@ SGL_DEVICE uint32_t silu(const float acc) {
 
 template <bool kUsePDL, int kS>
 __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ Params p) {
-  static_assert(kS == 4 || kS == 8, "kS must be 4 or 8");
+  static_assert(kS == 3 || kS == 4 || kS == 8, "kS must be 3, 4, or 8");
   const int c = blockIdx.x * kThreads + threadIdx.x;
   const int64_t n = blockIdx.y;
   if (c >= p.pairs) return;
@@ -76,9 +81,27 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
   const int64_t wrow = load_index(p.win_idx, n, p.wi64);
   uint32_t* const st = p.state + slot * p.s_state + 3 * c;
   uint32_t s[3], x[kS];
+  if (p.pending_step && wrow < 0) return;
+  uint32_t* const wdst = p.win + wrow * p.s_win + (kS + 2) * c;
+  const int off = p.pending_step ? p.pending_step[wrow] : -1;
+  if (off >= 0) {
+    // This thread owns both channels; read the pending slice before overwriting wdst.
+    uint32_t wreg[kS + 2];
 #pragma unroll
-  for (int i = 0; i < 3; ++i)
-    s[i] = st[i];
+    for (int i = 0; i < kS + 2; ++i) wreg[i] = wdst[i];
+    constexpr int kHalfStride = kS + 2;
+#pragma unroll
+    for (int i = 0; i < kS; ++i) {
+      if (i != off) continue;
+      s[0] = pack(half_at(wreg, i), half_at(wreg, i + 1));
+      s[1] = pack(half_at(wreg, i + 2), half_at(wreg, kHalfStride + i));
+      s[2] = pack(half_at(wreg, kHalfStride + i + 1), half_at(wreg, kHalfStride + i + 2));
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < 3; ++i)
+      s[i] = st[i];
+  }
 #pragma unroll
   for (int t = 0; t < kS; ++t)
     x[t] = p.x[(n * kS + t) * p.s_x + c];
@@ -111,17 +134,25 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
 #pragma unroll
   for (int t = 0; t < kS; ++t)
     p.out[(n * kS + t) * p.s_out + c] = pack(o[0][t], o[1][t]);
-  constexpr int kWinPairs = (kS + 2) / 2;
   // Window entries of channel 2c, then 2c+1: state[1..2], then the kS inputs.
-  uint32_t* const wdst = p.win + wrow * p.s_win + (kS + 2) * c;
-  wdst[0] = (s[0] >> 16) | (s[1] << 16);
+  if constexpr (kS == 3) {
+    wdst[0] = (s[0] >> 16) | (s[1] << 16);
+    wdst[1] = (x[0] & 0xffffu) | (x[1] << 16);
+    wdst[2] = (x[2] & 0xffffu) | (s[2] << 16);
+    wdst[3] = (s[2] >> 16) | (x[0] & 0xffff0000u);
+    wdst[4] = (x[1] >> 16) | (x[2] & 0xffff0000u);
+  } else {
+    constexpr int kWinPairs = (kS + 2) / 2;
+    wdst[0] = (s[0] >> 16) | (s[1] << 16);
 #pragma unroll
-  for (int i = 0; i < kS / 2; ++i)
-    wdst[1 + i] = (x[2 * i] & 0xffffu) | (x[2 * i + 1] << 16);
-  wdst[kWinPairs] = s[2];
+    for (int i = 0; i < kS / 2; ++i)
+      wdst[1 + i] = (x[2 * i] & 0xffffu) | (x[2 * i + 1] << 16);
+    wdst[kWinPairs] = s[2];
 #pragma unroll
-  for (int i = 0; i < kS / 2; ++i)
-    wdst[kWinPairs + 1 + i] = (x[2 * i] >> 16) | (x[2 * i + 1] & 0xffff0000u);
+    for (int i = 0; i < kS / 2; ++i)
+      wdst[kWinPairs + 1 + i] = (x[2 * i] >> 16) | (x[2 * i + 1] & 0xffff0000u);
+  }
+  if (p.pending_step) return;
   // New state: the last 3 inputs of channel 2c, then of 2c+1.
   st[0] = (x[kS - 3] & 0xffffu) | (x[kS - 2] << 16);
   st[1] = (x[kS - 1] & 0xffffu) | (x[kS - 3] & 0xffff0000u);
@@ -132,8 +163,8 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
 
 /// \brief Host launcher: one thread per bf16 channel pair, one grid row per request.
 /// \tparam kUsePDL Launch with programmatic dependent launch.
-/// \tparam kS Draft tokens per request (4 or 8).
-template <bool kUsePDL, int kS>
+/// \tparam kS Draft tokens per request (3, 4, or 8).
+template <bool kUsePDL, int kS, typename... Cursor>
 struct GdnVerifyConv {
   static void
   run(const tvm::ffi::TensorView x,
@@ -143,7 +174,8 @@ struct GdnVerifyConv {
       const tvm::ffi::TensorView out,
       const tvm::ffi::TensorView state_idx,
       const tvm::ffi::TensorView win_idx,
-      int64_t pad_slot) {
+      int64_t pad_slot,
+      Cursor... cursor) {
     using namespace host;
     using namespace gdn_verify_conv;
     auto T_ = SymbolicSize{"tokens"};
@@ -155,13 +187,20 @@ struct GdnVerifyConv {
     TensorMatcher({T_, C_}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 1}).verify(out);
     TensorMatcher({C_, 4}).with_dtype<bf16_t>().with_device(device).with_strides({4, 1}).verify(weight);
     TensorMatcher({-1, C_, 3}).with_dtype<bf16_t>().with_device(device).with_strides({-1, 3, 1}).verify(state);
-    TensorMatcher({-1, C_, kS + 2})
+    auto R_ = SymbolicSize{"window rows"};
+    TensorMatcher({R_, C_, kS + 2})
         .with_dtype<bf16_t>()
         .with_device(device)
         .with_strides({-1, kS + 2, 1})
         .verify(window);
     TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({1}).verify(state_idx);
     TensorMatcher({B_}).with_dtype<int32_t, int64_t>().with_device(device).with_strides({1}).verify(win_idx);
+    const int32_t* pending = nullptr;
+    if constexpr (sizeof...(Cursor)) {
+      const auto& steps = (cursor, ...);
+      TensorMatcher({R_}).with_dtype<int32_t>().with_device(device).with_strides({1}).verify(steps);
+      pending = static_cast<const int32_t*>(steps.data_ptr());
+    }
     const int64_t rows = B_.unwrap();
     const int64_t dim = C_.unwrap();
     RuntimeCheck(T_.unwrap() == rows * kS, "the conv takes kS draft tokens per request");
@@ -181,6 +220,7 @@ struct GdnVerifyConv {
         .out = static_cast<uint32_t*>(out.data_ptr()),
         .state_idx = state_idx.data_ptr(),
         .win_idx = win_idx.data_ptr(),
+        .pending_step = pending,
         .s_x = x.stride(0) / 2,
         .s_out = out.stride(0) / 2,
         .s_state = state.stride(0) / 2,

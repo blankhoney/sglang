@@ -1213,6 +1213,13 @@ def commit_mamba_states_after_verify(
             replay_indices=replay_indices,
             accept_lens=accept_lens,
             last_correct_step_indices=last_correct_step_indices,
+            **(
+                mamba_pool.lazy_conv_commit_options(
+                    model_runner, replay_track_indices, draft_token_num
+                )
+                if hasattr(mamba_pool, "lazy_conv_commit_options")
+                else {}
+            ),
             max_spec_len=draft_token_num,
             fold_every_commit=spec_state.temporal.dtype != torch.float32,
             mamba_track_indices=replay_track_indices,

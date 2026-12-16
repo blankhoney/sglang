@@ -2895,6 +2895,9 @@ class Envs:
     # Run the GDN ReplaySSM target verify in a tcgen05 CUDA kernel on SM100 and
     # SM103; other GPUs and layouts keep the Triton kernel.
     SGLANG_ENABLE_GDN_REPLAYSSM_VERIFY_CUDA = EnvBool(False)
+    # Keep GDN verify conv history in per-request deduplicated windows across
+    # consecutive verify steps instead of scattering conv_states every step.
+    SGLANG_GDN_LAZY_CONV_COMMIT = EnvBool(False)
 
     # ===================================================================
     # Plugin system

@@ -1,4 +1,4 @@
-"""CUDA causal conv1d for GDN target-verify draft windows (width 4, SiLU, 4 or 8 tokens)."""
+"""CUDA causal conv1d for GDN target-verify draft windows (width 4, SiLU, 3, 4, or 8 tokens)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from sglang.kernels.jit.utils import (
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-_SUPPORTED_DRAFT_TOKENS = (4, 8)
+_SUPPORTED_DRAFT_TOKENS = (3, 4, 8)
 _WIDTH = 4
 _INDEX_DTYPES = (torch.int32, torch.int64)
 
@@ -32,7 +32,10 @@ def _jit_gdn_verify_conv_module(draft_token_num: int) -> Module:
         "gdn_verify_conv",
         *args,
         cuda_files=["mamba/gdn_verify_conv.cuh"],
-        cuda_wrappers=[("conv", f"GdnVerifyConv<{args}>::run")],
+        cuda_wrappers=[
+            ("conv", f"GdnVerifyConv<{args}>::run"),
+            ("conv_lazy", f"GdnVerifyConv<{args}, tvm::ffi::TensorView>::run"),
+        ],
     )
 
 
@@ -107,9 +110,11 @@ def gdn_verify_conv(
     *,
     draft_token_num: int,
     pad_slot_id: int = -1,
+    pending_step: torch.Tensor | None = None,
 ) -> torch.Tensor:
     out = torch.empty(x.shape, dtype=x.dtype, device=x.device)
-    _jit_gdn_verify_conv_module(draft_token_num).conv(
+    module = _jit_gdn_verify_conv_module(draft_token_num)
+    args = (
         x,
         weight,
         conv_states,
@@ -119,4 +124,8 @@ def gdn_verify_conv(
         window_indices,
         pad_slot_id,
     )
+    if pending_step is None:
+        module.conv(*args)
+    else:
+        module.conv_lazy(*args, pending_step)
     return out

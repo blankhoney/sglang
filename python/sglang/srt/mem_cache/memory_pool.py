@@ -1330,6 +1330,10 @@ class MambaPool:
                 if enable_linear_replayssm_spec and not self.replayssm_spec_fold
                 else None
             )
+            # Activated once the CUDA verify conv is ready, before graph capture.
+            self.replayssm_conv_fallback_step = False
+            self.replayssm_conv_pending_step = None
+            self.replayssm_conv_pending_slot = None
             self.replayssm_cache_base = (
                 torch.zeros((spec_state_size + 1,), dtype=torch.int32, device=device)
                 if enable_linear_replayssm_spec and not self.replayssm_spec_fold
@@ -1385,6 +1389,98 @@ class MambaPool:
             ),
         )
 
+    def enable_lazy_conv_commit(self) -> None:
+        if self.replayssm_conv_pending_step is None:
+            self.replayssm_conv_pending_step = torch.full_like(
+                self.replayssm_spec_write_pos, -1
+            )
+            self.replayssm_conv_pending_slot = torch.full_like(
+                self.replayssm_spec_write_pos, -1
+            )
+
+    def lazy_conv_enabled(self, runner, track_indices) -> bool:
+        args = getattr(runner, "server_args", None)
+        return (
+            getattr(args, "disable_radix_cache", None) is True
+            and track_indices is None
+            and not self.replayssm_conv_fallback_step
+            and self.replayssm_conv_pending_step is not None
+        )
+
+    def lazy_conv_commit_options(
+        self, runner, track_indices, width: int | None = None
+    ) -> dict:
+        pending = self.replayssm_conv_pending_step
+        if pending is None:
+            return {}
+        if width is None:
+            from sglang.srt.runtime_context import get_spec
+
+            width = get_spec().speculative_num_draft_tokens
+        fixed = width == self.mamba_cache.intermediate_conv_window[0].shape[2]
+        defer = fixed and self.lazy_conv_enabled(runner, track_indices)
+        self.replayssm_conv_fallback_step = False
+        return dict(
+            conv_pending_step=pending,
+            conv_pending_slot=self.replayssm_conv_pending_slot,
+            defer_conv=defer,
+        )
+
+    def drain_pending_conv(self, units: torch.Tensor, slots: torch.Tensor) -> None:
+        pending = self.replayssm_conv_pending_step
+        if pending is None or units.numel() == 0:
+            return
+        from sglang.kernels.ops.attention.linear.gdn_replayssm_spec_decode import (
+            commit_conv_step,
+        )
+        from sglang.kernels.ops.mamba.mamba_state_scatter_triton import (
+            fused_conv_window_scatter_with_mask,
+        )
+
+        state = self.get_speculative_mamba2_params_all_layers()
+        fused_conv_window_scatter_with_mask(
+            state.conv[0],
+            state.intermediate_conv_window[0],
+            slots,
+            pending[units],
+            units,
+        )
+        commit_conv_step(
+            pending, units, slots, pending_slot=self.replayssm_conv_pending_slot
+        )
+
+    def invalidate_pending_conv_slots(self, slots) -> None:
+        """Clear any deferred conv cursor still pointing at physical ``slots``."""
+        pending = self.replayssm_conv_pending_step
+        pending_slot = self.replayssm_conv_pending_slot
+        if pending is None or pending_slot is None:
+            return
+        slot_t = (
+            slots.to(device=pending_slot.device, dtype=pending_slot.dtype).reshape(-1)
+            if isinstance(slots, torch.Tensor)
+            else torch.as_tensor(
+                slots, device=pending_slot.device, dtype=pending_slot.dtype
+            ).reshape(-1)
+        )
+        if slot_t.numel() == 0:
+            return
+        match = torch.isin(pending_slot, slot_t)
+        pending.masked_fill_(match, -1)
+        pending_slot.masked_fill_(match, -1)
+
+    def drain_all_pending_conv(self) -> None:
+        """Materialize every pending conv window before host backup or slot copies."""
+        pending = self.replayssm_conv_pending_step
+        pending_slot = self.replayssm_conv_pending_slot
+        if pending is None or pending_slot is None:
+            return
+        active = (pending >= 0) & (pending_slot >= 0)
+        units = torch.nonzero(active, as_tuple=False).reshape(-1)
+        if units.numel() == 0:
+            return
+        slots = pending_slot[units]
+        self.drain_pending_conv(units, slots)
+
     def get_speculative_mamba2_params_all_layers(self) -> SpeculativeState:
         assert isinstance(self.mamba_cache, self.SpeculativeState)
         return self.mamba_cache
@@ -1435,6 +1531,7 @@ class MambaPool:
 
     def clear_slots(self, indices: torch.Tensor):
         """Zero out mamba state at the given pool indices. Must run on forward stream."""
+        self.invalidate_pending_conv_slots(indices)
         for sibling in self._slot_siblings:
             sibling.reset_slots(indices)
         idx64 = indices.to(torch.int64)
@@ -1492,6 +1589,7 @@ class MambaPool:
                 f"(write_pos==0), got {src_wp.tolist()} for src "
                 f"{src_indices.tolist()}"
             )
+        self.drain_all_pending_conv()
         if self._should_fuse_slot_ops():
             from sglang.srt.mem_cache.mamba_slot_fused import fused_copy_conv_slots
 
@@ -1515,6 +1613,7 @@ class MambaPool:
             sibling.copy_slots(src_indices, dst_indices)
 
     def get_cpu_copy(self, indices):
+        self.drain_all_pending_conv()
         current_platform.synchronize()
         conv_cpu = [
             conv[:, indices].to("cpu", non_blocking=True)
@@ -1530,6 +1629,7 @@ class MambaPool:
         return conv_cpu, temporal_cpu
 
     def load_cpu_copy(self, mamba_cache_cpu, indices):
+        self.invalidate_pending_conv_slots(indices)
         # The trailing element exists exactly when this instance registered siblings:
         # the pool that saved the copy is the pool that loads it.
         siblings_cpu = None
