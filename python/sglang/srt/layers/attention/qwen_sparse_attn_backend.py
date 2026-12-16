@@ -2029,24 +2029,24 @@ class QwenSparseAttnBackend(AttentionBackend):
             v_scales=kv_scales[1],
         )
         q_contig = q.contiguous()
+        max_q = max(extend_lens, default=1)
         output = None
-        if is_fresh_unpadded:
-            from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
-                can_use_sparse_gqa_prefill_sm120,
-                sparse_gqa_prefill_sm120,
-            )
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
+        from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
+            can_use_sparse_gqa_prefill_chunked,
+            can_use_sparse_gqa_prefill_sm120,
+            sparse_gqa_prefill_chunked,
+            sparse_gqa_prefill_sm120,
+        )
+        from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
-            if (
-                not is_batch_invariant_mode_enabled()
-                and can_use_sparse_gqa_prefill_sm120(
-                    q_contig,
-                    packed_k,
-                    packed_v,
-                    max_seqlen,
-                    topk_indices,
-                    cu_seqlens_q,
-                )
+        if not is_batch_invariant_mode_enabled():
+            if is_fresh_unpadded and can_use_sparse_gqa_prefill_sm120(
+                q_contig,
+                packed_k,
+                packed_v,
+                max_seqlen,
+                topk_indices,
+                cu_seqlens_q,
             ):
                 output = sparse_gqa_prefill_sm120(
                     q_contig,
@@ -2056,6 +2056,27 @@ class QwenSparseAttnBackend(AttentionBackend):
                     topk_indices,
                     cu_seqlens_q,
                     layer.scaling,
+                )
+            elif can_use_sparse_gqa_prefill_chunked(
+                q_contig,
+                packed_k,
+                packed_v,
+                max_q,
+                topk_indices,
+                cu_seqlens_q,
+                cu_seqlens_k,
+                sequence_lens_tensor,
+            ):
+                output = sparse_gqa_prefill_chunked(
+                    q_contig,
+                    packed_k,
+                    packed_v,
+                    topk_indices,
+                    cu_seqlens_q,
+                    cu_seqlens_k,
+                    sequence_lens_tensor,
+                    layer.scaling,
+                    max_q=max_q,
                 )
         if output is None:
             output = sparse_gqa_fwd_interface_triton_ck(
@@ -2067,6 +2088,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 cu_seqlens_k,
                 sequence_lens_tensor,
                 layer.scaling,
+                max_q=max_q,
             )
         return self._pad_extend_output(output, num_output_rows)
 

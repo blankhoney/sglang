@@ -7,7 +7,9 @@ import pytest
 import torch
 
 from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
+    can_use_sparse_gqa_prefill_chunked,
     can_use_sparse_gqa_prefill_sm120,
+    sparse_gqa_prefill_chunked,
     sparse_gqa_prefill_sm120,
 )
 from sglang.kernels.ops.quantization.fp4_compressed_kv import (
@@ -23,8 +25,12 @@ register_cuda_ci(est_time=30, stage="base-b", runner_config="1-gpu-small")
 
 # A marker, not pytest.skip(): the suite runs this file as a script.
 pytestmark = pytest.mark.skipif(
-    not (torch.cuda.is_available() and torch.cuda.get_device_capability() == (12, 0)),
-    reason="SM120 required",
+    not (
+        torch.cuda.is_available()
+        and torch.version.hip is None
+        and torch.cuda.get_device_capability()[0] >= 8
+    ),
+    reason="CUDA SM80+ required",
 )
 
 
@@ -85,6 +91,62 @@ def test_sparse_gqa_prefill_sm120_bit_exact(seqlens: list[int], topk: int, fp4: 
         q, k, v, indices, cu, cu, lengths, scale, max_q=max_seqlen
     )
     assert torch.equal(actual, expected_ck)
+
+
+@pytest.mark.parametrize("fp4", [False, True])
+@pytest.mark.parametrize(
+    "q_and_prefix",
+    [
+        [(1024, 4096)],
+        [(512, 0), (640, 2048), (768, 4096)],
+        [(513, 8192), (513, 12288)],
+    ],
+)
+@pytest.mark.parametrize("topk", [64, 512, 2048])
+@torch.inference_mode()
+def test_sparse_gqa_prefill_chunked_bit_exact(
+    q_and_prefix: list[tuple[int, int]], topk: int, fp4: bool
+):
+    gen = torch.Generator(device="cuda").manual_seed(99)
+    q_lens = [ql for ql, _ in q_and_prefix]
+    kv_lens = [ql + pl for ql, pl in q_and_prefix]
+    total_q = sum(q_lens)
+    total_k = sum(kv_lens)
+
+    q = (torch.randn((total_q, 16, 256), device="cuda", generator=gen) * 0.2).to(
+        torch.bfloat16
+    )
+    k, v = _kv(total_k, fp4, gen), _kv(total_k, fp4, gen)
+    cu_q = torch.tensor(
+        [0] + torch.tensor(q_lens).cumsum(0).tolist(), dtype=torch.int64, device="cuda"
+    )
+    cu_k = torch.tensor(
+        [0] + torch.tensor(kv_lens).cumsum(0).tolist(), dtype=torch.int64, device="cuda"
+    )
+    kv_lens_t = torch.tensor(kv_lens, dtype=torch.int32, device="cuda")
+
+    indices = torch.full((total_q, topk), -1, dtype=torch.int32, device="cuda")
+    q_off = 0
+    for ql, pl in q_and_prefix:
+        for row in range(ql):
+            visible = pl + row + 1
+            count = min(visible, topk)
+            picked = torch.randperm(visible, device="cuda", generator=gen)[:count]
+            indices[q_off + row, :count] = torch.sort(picked)[0].to(torch.int32)
+        q_off += ql
+
+    scale = 256**-0.5
+    max_q = max(q_lens)
+    assert can_use_sparse_gqa_prefill_chunked(
+        q, k, v, max_q, indices, cu_q, cu_k, kv_lens_t
+    )
+    actual = sparse_gqa_prefill_chunked(
+        q, k, v, indices, cu_q, cu_k, kv_lens_t, scale, max_q=max_q
+    )
+    expected = sparse_gqa_fwd_interface_triton_ck(
+        q, k, v, indices, cu_q, cu_k, kv_lens_t, scale, max_q=max_q
+    )
+    assert torch.equal(actual, expected)
 
 
 if __name__ == "__main__":

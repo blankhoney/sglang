@@ -50,10 +50,13 @@ struct Params {
   const uint8_t* v;           // [rows, 2, 256]
   __nv_bfloat16* out;         // [rows, 16, 256]
   const int32_t* indices;     // [rows, topk], positions inside the row's sequence
-  const int64_t* cu_seqlens;  // [sequences + 1]
+  const int64_t* cu_seqlens;    // [sequences + 1] query offsets
+  const int64_t* cu_seqlens_k;  // [sequences + 1] key/value offsets
+  const int32_t* kv_lens;       // [sequences] logical kv length (nullptr on fresh)
   float scale;
   int32_t topk;
   int64_t rows;
+  int64_t k_rows;
 };
 
 __device__ __forceinline__ float bf16_bits_to_float(uint32_t bits) {
@@ -124,11 +127,15 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
   const int64_t sequence_start = p.cu_seqlens[sequence];
   const int64_t sequence_end = p.cu_seqlens[sequence + 1];
   if (sequence_start < 0 || sequence_start > sequence_end || sequence_end > p.rows) return;
-  const int64_t sequence_length = sequence_end - sequence_start;
-  if (query_row >= sequence_length) return;
+  const int64_t q_length = sequence_end - sequence_start;
+  if (query_row >= q_length) return;
   const int64_t query = sequence_start + query_row;
+  const int64_t k_start = p.cu_seqlens_k[sequence];
+  const int64_t sequence_length = p.kv_lens != nullptr ? static_cast<int64_t>(p.kv_lens[sequence]) : q_length;
+  if (k_start < 0 || sequence_length < 0 || k_start + sequence_length > p.k_rows) return;
 
-  const int row_topk = min(p.topk, query_row + 1);
+  const int64_t visible = static_cast<int64_t>(query_row) + sequence_length - q_length + 1;
+  const int row_topk = visible <= 0 ? 0 : (visible < p.topk ? static_cast<int>(visible) : p.topk);
   const int row_limit = min(p.topk, (row_topk + kBlock - 1) / kBlock * kBlock);
   const int blocks = (row_limit + kBlock - 1) / kBlock;
   const int slices = blocks * 2 * kSlices;
@@ -153,8 +160,8 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
 
   const int token_group = lane >> 3;
   const int copy_chunk = lane & 7;
-  const uint8_t* const k_rows = p.k + (sequence_start * kKvHeads + group) * (kDim * 2);
-  const uint8_t* const v_rows = p.v + (sequence_start * kKvHeads + group) * (kDim * 2);
+  const uint8_t* const k_rows = p.k + (k_start * kKvHeads + group) * (kDim * 2);
+  const uint8_t* const v_rows = p.v + (k_start * kKvHeads + group) * (kDim * 2);
   const int32_t* const index_row = p.indices + query * p.topk;
   const uint32_t ring = static_cast<uint32_t>(__cvta_generic_to_shared(ring_storage)) + warp * (kRing * kSlotBytes);
   int token[4] = {-1, -1, -1, -1};
@@ -365,12 +372,94 @@ run(tvm::ffi::TensorView q,
       .out = static_cast<__nv_bfloat16*>(out.data_ptr()),
       .indices = static_cast<const int32_t*>(indices.data_ptr()),
       .cu_seqlens = static_cast<const int64_t*>(cu_seqlens.data_ptr()),
+      .cu_seqlens_k = static_cast<const int64_t*>(cu_seqlens.data_ptr()),
+      .kv_lens = nullptr,
       .scale = static_cast<float>(scale),
       .topk = static_cast<int32_t>(indices.size(1)),
       .rows = rows.unwrap(),
+      .k_rows = rows.unwrap(),
   };
   host::LaunchKernel(
       dim3(static_cast<unsigned>((max_seqlen + kWarps - 1) / kWarps), static_cast<unsigned>(sequences * kKvHeads)),
+      dim3(32 * kWarps),
+      q.device())
+      .enable_pdl(false)(sparse_gqa_prefill_kernel<kMinBlocks, kAhead, kCacheL1, kWarps>, params);
+}
+
+template <int kMinBlocks, int kAhead, bool kCacheL1, int kWarps>
+inline void run_chunked(
+    tvm::ffi::TensorView q,
+    tvm::ffi::TensorView k,
+    tvm::ffi::TensorView v,
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView indices,
+    tvm::ffi::TensorView cu_seqlens_q,
+    tvm::ffi::TensorView cu_seqlens_k,
+    tvm::ffi::TensorView kv_lens,
+    double scale,
+    int64_t max_q) {
+  using host::RuntimeCheck;
+  using host::TensorMatcher;
+  host::SymbolicSize rows{"rows"}, k_rows{"k_rows"};
+  host::SymbolicDevice device;
+  device.set_options<kDLCUDA>();
+  TensorMatcher({rows, kQueryHeads, kDim})
+      .with_dtype<__nv_bfloat16>()
+      .with_device(device)
+      .ensure_alignment(4)
+      .verify(q);
+  TensorMatcher({rows, kQueryHeads, kDim})
+      .with_dtype<__nv_bfloat16>()
+      .with_device(device)
+      .ensure_alignment(alignof(__nv_bfloat16))
+      .verify(out);
+  TensorMatcher({k_rows, kKvHeads, kDim})
+      .with_dtype<__nv_bfloat16>()
+      .with_device(device)
+      .ensure_alignment(16)
+      .verify(k)
+      .verify(v);
+  TensorMatcher({rows, -1})
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .ensure_alignment(alignof(int32_t))
+      .verify(indices);
+  TensorMatcher({-1})
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .ensure_alignment(alignof(int64_t))
+      .verify(cu_seqlens_q);
+  const int64_t sequences = cu_seqlens_q.size(0) - 1;
+  RuntimeCheck(sequences > 0 && sequences <= 65535 / kKvHeads, "Unsupported sparse GQA batch size");
+  TensorMatcher({sequences + 1})
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .ensure_alignment(alignof(int64_t))
+      .verify(cu_seqlens_k);
+  TensorMatcher({sequences})
+      .with_dtype<int32_t>()
+      .with_device(device)
+      .ensure_alignment(alignof(int32_t))
+      .verify(kv_lens);
+  if (rows.unwrap() == 0) return;
+  RuntimeCheck(max_q > 0 && max_q <= (1 << 20), "Unsupported sparse GQA max_q");
+  RuntimeCheck(indices.size(1) > 0 && indices.size(1) <= std::numeric_limits<int32_t>::max(), "Invalid topk");
+  const Params params{
+      .q = static_cast<const __nv_bfloat16*>(q.data_ptr()),
+      .k = static_cast<const uint8_t*>(k.data_ptr()),
+      .v = static_cast<const uint8_t*>(v.data_ptr()),
+      .out = static_cast<__nv_bfloat16*>(out.data_ptr()),
+      .indices = static_cast<const int32_t*>(indices.data_ptr()),
+      .cu_seqlens = static_cast<const int64_t*>(cu_seqlens_q.data_ptr()),
+      .cu_seqlens_k = static_cast<const int64_t*>(cu_seqlens_k.data_ptr()),
+      .kv_lens = static_cast<const int32_t*>(kv_lens.data_ptr()),
+      .scale = static_cast<float>(scale),
+      .topk = static_cast<int32_t>(indices.size(1)),
+      .rows = rows.unwrap(),
+      .k_rows = k_rows.unwrap(),
+  };
+  host::LaunchKernel(
+      dim3(static_cast<unsigned>((max_q + kWarps - 1) / kWarps), static_cast<unsigned>(sequences * kKvHeads)),
       dim3(32 * kWarps),
       q.device())
       .enable_pdl(false)(sparse_gqa_prefill_kernel<kMinBlocks, kAhead, kCacheL1, kWarps>, params);
