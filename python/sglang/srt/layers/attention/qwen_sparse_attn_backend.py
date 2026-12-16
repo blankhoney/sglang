@@ -2633,6 +2633,11 @@ class QwenSparseAttnBackend(AttentionBackend):
             row_requests = metadata.row_req_pool_indices
             if row_requests is None:
                 row_requests = forward_batch.req_pool_indices
+            rows_per_req = (
+                int(getattr(forward_batch.spec_info, "draft_token_num", 1) or 1)
+                if forward_batch.forward_mode.is_target_verify()
+                else 1
+            )
             output = qsa_fp4_sparse_decode(
                 q.contiguous(),
                 k_buffer,
@@ -2645,6 +2650,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                 metadata.sequence_lengths,
                 layer.scaling,
                 batch_invariant=is_batch_invariant_mode_enabled(),
+                rows_per_req=rows_per_req,
             )
             return output.reshape(q.shape[0], -1)
         trtllm_decode = _resolve_trtllm_sparse_decode()

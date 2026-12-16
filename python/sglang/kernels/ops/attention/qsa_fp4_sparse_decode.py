@@ -306,6 +306,173 @@ def _qsa_fp4_high_batch_kernel(
 
 
 @triton.jit
+def _qsa_fp4_packed_single_pass_kernel(
+    Q,
+    KC,
+    VC,
+    KS,
+    VS,
+    REQ_TO_TOKEN,
+    ROW_REQ,
+    IDX,
+    SEQ_LENS,
+    OUT,
+    scale,
+    stride_q_row,
+    stride_out_row,
+    req_stride,
+    idx_stride,
+    rows,
+    topk,
+    num_tiles,
+    HEADS_KV: tl.constexpr,
+    GROUP: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    PACK: tl.constexpr,
+    PACK_PAD: tl.constexpr,
+):
+    """Pack PACK consecutive rows of the same request into one CTA (PACK_PAD * GROUP MMA rows).
+
+    Checks per-tile column agreement across all PACK rows: matching tiles share one FP4 K/V load
+    and dequantization; divergent tiles and mixed-request packs fall back per-row on-device.
+    """
+    group_id = tl.program_id(0).to(tl.int64)
+    kvh = tl.program_id(1)
+    r0 = group_id * PACK
+    has_all = (r0 + PACK - 1) < rows
+    HALF: tl.constexpr = D // 2
+    M_PAD: tl.constexpr = PACK_PAD * GROUP
+    half = tl.arange(0, HALF)
+    p = tl.arange(0, PACK_PAD)
+    pmask = p < PACK
+
+    req0 = tl.load(ROW_REQ + r0).to(tl.int64)
+    safe_r = tl.where(has_all & pmask, r0 + p, r0)
+    reqs = tl.load(ROW_REQ + safe_r).to(tl.int64)
+    same_req = tl.min(((~pmask) | (reqs == req0)).to(tl.int32), axis=0) == 1
+    can_pack = has_all & same_req
+
+    if can_pack:
+        m = tl.arange(0, M_PAD)
+        sub_row = m // GROUP
+        local_g = m % GROUP
+        active_m = sub_row < PACK
+        q_row_idx = r0 + tl.minimum(sub_row, PACK - 1)
+        q_ptr = Q + q_row_idx[:, None] * stride_q_row + (kvh * GROUP + local_g)[:, None] * D
+        q_even = tl.load(q_ptr + 2 * half[None, :], mask=active_m[:, None], other=0.0)
+        q_odd = tl.load(q_ptr + 2 * half[None, :] + 1, mask=active_m[:, None], other=0.0)
+        lens = tl.load(SEQ_LENS + safe_r, mask=pmask, other=0)
+
+        m_i = tl.full((M_PAD,), float("-inf"), tl.float32)
+        l_i = tl.zeros((M_PAD,), tl.float32)
+        acc_even = tl.zeros((M_PAD, HALF), tl.float32)
+        acc_odd = tl.zeros((M_PAD, HALF), tl.float32)
+
+        for tile_idx in range(0, num_tiles):
+            cols = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+            cmask = cols < topk
+            pos2d = tl.load(
+                IDX + safe_r[:, None] * idx_stride + cols[None, :],
+                mask=pmask[:, None] & cmask[None, :],
+                other=-1,
+            )
+            val2d = pmask[:, None] & (pos2d >= 0) & (pos2d < lens[:, None])
+            valid_any = tl.max(val2d.to(tl.int32), axis=0) != 0
+            if tl.max(valid_any.to(tl.int32), axis=0) != 0:
+                pos_max = tl.max(tl.where(val2d, pos2d, -1), axis=0)
+                pos_min = tl.min(tl.where(val2d, pos2d, 2147483647), axis=0)
+                all_compat = (
+                    tl.min(((~valid_any) | (pos_max == pos_min)).to(tl.int32), axis=0) == 1
+                )
+                if all_compat:
+                    slot = tl.load(
+                        REQ_TO_TOKEN + req0 * req_stride + tl.where(valid_any, pos_max, 0),
+                        mask=valid_any,
+                        other=0,
+                    ).to(tl.int64)
+                    kv_row = slot * HEADS_KV + kvh
+                    k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row, valid_any, HALF)
+                    v_lo, v_hi = _load_fp4_rows(VC, VS, kv_row, valid_any, HALF)
+                    valid_m = tl.reshape(
+                        tl.broadcast_to(val2d[:, None, :], (PACK_PAD, GROUP, BLOCK_N)),
+                        (M_PAD, BLOCK_N),
+                    )
+                    m_i, l_i, acc_even, acc_odd = _qsa_tile_update(
+                        q_even, q_odd, k_lo, k_hi, v_lo, v_hi, valid_m, scale, m_i, l_i, acc_even, acc_odd
+                    )
+                else:
+                    for sub in tl.static_range(0, PACK):
+                        sub_r = r0 + sub
+                        sub_len = tl.load(SEQ_LENS + sub_r)
+                        sub_p = tl.load(IDX + sub_r * idx_stride + cols, mask=cmask, other=-1)
+                        sub_v = (sub_p >= 0) & (sub_p < sub_len)
+                        if tl.max(sub_v.to(tl.int32), axis=0) != 0:
+                            slot = tl.load(
+                                REQ_TO_TOKEN + req0 * req_stride + tl.where(sub_v, sub_p, 0),
+                                mask=sub_v,
+                                other=0,
+                            ).to(tl.int64)
+                            kv_row = slot * HEADS_KV + kvh
+                            k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row, sub_v, HALF)
+                            v_lo, v_hi = _load_fp4_rows(VC, VS, kv_row, sub_v, HALF)
+                            m_n, l_n, ae_n, ao_n = _qsa_tile_update(
+                                q_even, q_odd, k_lo, k_hi, v_lo, v_hi, sub_v[None, :], scale, m_i, l_i, acc_even, acc_odd
+                            )
+                            rm = sub_row == sub
+                            m_i = tl.where(rm, m_n, m_i)
+                            l_i = tl.where(rm, l_n, l_i)
+                            acc_even = tl.where(rm[:, None], ae_n, acc_even)
+                            acc_odd = tl.where(rm[:, None], ao_n, acc_odd)
+
+        denom = tl.where(l_i > 0.0, l_i, 1.0)
+        out_even = (acc_even / denom[:, None]).to(OUT.dtype.element_ty)
+        out_odd = (acc_odd / denom[:, None]).to(OUT.dtype.element_ty)
+        out_full = tl.interleave(out_even, out_odd)
+        dims = tl.arange(0, D)
+        out_ptr = OUT + q_row_idx[:, None] * stride_out_row + (kvh * GROUP + local_g)[:, None] * D
+        tl.store(out_ptr + dims[None, :], out_full, mask=active_m[:, None])
+    else:
+        g = tl.arange(0, 16)
+        gmask = (g < GROUP)[:, None]
+        dims = tl.arange(0, D)
+        for sub in range(0, PACK):
+            cur_r = r0 + sub
+            if cur_r < rows:
+                cur_req = tl.load(ROW_REQ + cur_r).to(tl.int64)
+                cur_len = tl.load(SEQ_LENS + cur_r)
+                q_ptr = Q + cur_r * stride_q_row + (kvh * GROUP + g)[:, None] * D
+                q_even = tl.load(q_ptr + 2 * half[None, :], mask=gmask, other=0.0)
+                q_odd = tl.load(q_ptr + 2 * half[None, :] + 1, mask=gmask, other=0.0)
+                m_i = tl.full((16,), float("-inf"), tl.float32)
+                l_i = tl.zeros((16,), tl.float32)
+                acc_even = tl.zeros((16, HALF), tl.float32)
+                acc_odd = tl.zeros((16, HALF), tl.float32)
+                for tile_idx in range(0, num_tiles):
+                    cols = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+                    pos = tl.load(IDX + cur_r * idx_stride + cols, mask=cols < topk, other=-1)
+                    valid = (pos >= 0) & (pos < cur_len)
+                    if tl.max(valid.to(tl.int32), axis=0) != 0:
+                        slot = tl.load(
+                            REQ_TO_TOKEN + cur_req * req_stride + tl.where(valid, pos, 0),
+                            mask=valid,
+                            other=0,
+                        ).to(tl.int64)
+                        kv_row = slot * HEADS_KV + kvh
+                        k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row, valid, HALF)
+                        v_lo, v_hi = _load_fp4_rows(VC, VS, kv_row, valid, HALF)
+                        m_i, l_i, acc_even, acc_odd = _qsa_tile_update(
+                            q_even, q_odd, k_lo, k_hi, v_lo, v_hi, valid[None, :], scale, m_i, l_i, acc_even, acc_odd
+                        )
+                denom = tl.where(l_i > 0.0, l_i, 1.0)
+                out_even = (acc_even / denom[:, None]).to(OUT.dtype.element_ty)
+                out_odd = (acc_odd / denom[:, None]).to(OUT.dtype.element_ty)
+                out_full = tl.interleave(out_even, out_odd)
+                out_ptr = OUT + cur_r * stride_out_row + (kvh * GROUP + g)[:, None] * D
+                tl.store(out_ptr + dims[None, :], out_full, mask=gmask)
+
+
+@triton.jit
 def _qsa_fp4_merge_kernel(
     M_OUT,
     L_OUT,
@@ -346,6 +513,7 @@ def qsa_fp4_sparse_decode(
     seq_lens: torch.Tensor,
     scale: float,
     batch_invariant: bool = False,
+    rows_per_req: int = 1,
 ) -> torch.Tensor:
     """q [rows, heads_q, D] BF16; an FP4 pool as codes [slots, heads_kv, D/2] uint8
     with scales [slots, heads_kv, D/16] E4M3 bytes, or a BF16 pool [slots, heads_kv,
@@ -375,6 +543,50 @@ def qsa_fp4_sparse_decode(
         block_n = 64 if fp4 else 32
         num_sms = _device_sm_count(q.device.index if q.device.index is not None else 0)
         num_tiles = triton.cdiv(topk, block_n)
+        pack = 1
+        if rows_per_req > 1:
+            pack = (
+                4
+                if rows_per_req % 4 == 0
+                else (3 if rows_per_req % 3 == 0 else (2 if rows_per_req % 2 == 0 else 1))
+            )
+        if (
+            fp4
+            and page == 0
+            and pack > 1
+            and group in (4, 8)
+            and triton.cdiv(rows, pack) * heads_kv >= 2 * num_sms
+        ):
+            pack_pad = max(triton.next_power_of_2(pack), 16 // group)
+            _qsa_fp4_packed_single_pass_kernel[(triton.cdiv(rows, pack), heads_kv)](
+                q,
+                k_codes,
+                v_codes,
+                k_scales,
+                v_scales,
+                req_to_token,
+                row_requests,
+                topk_indices,
+                seq_lens,
+                out,
+                scale,
+                q.stride(0),
+                out.stride(0),
+                req_to_token.stride(0),
+                topk_indices.stride(0),
+                rows,
+                topk,
+                num_tiles,
+                HEADS_KV=heads_kv,
+                GROUP=group,
+                D=dim,
+                BLOCK_N=block_n,
+                PACK=pack,
+                PACK_PAD=pack_pad,
+                num_warps=4,
+                num_stages=1,
+            )
+            return out
         num_splits = _adaptive_num_splits(rows, heads_kv, num_tiles, num_sms)
         if num_splits == 1:
             _qsa_fp4_high_batch_kernel[(rows, heads_kv)](

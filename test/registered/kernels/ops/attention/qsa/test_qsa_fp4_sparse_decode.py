@@ -190,5 +190,35 @@ def test_qsa_fp4_single_pass_cuda_graph_replay():
     assert torch.equal(captured, expected)
 
 
+
+@pytest.mark.parametrize("rows_per_req", [2, 3, 4])
+@torch.inference_mode()
+def test_qsa_fp4_packed_verify_rows_exact(rows_per_req):
+    rows = 384 * rows_per_req
+    q, (kc, vc), (ks, vs), req_to_token, _, seq, idx = _setup(rows, seed=40 + rows_per_req)
+    # _setup allocates 2 request slots in req_to_token; alternate every pack to stay in bounds.
+    row_req = ((torch.arange(rows, device="cuda") // rows_per_req) % 2).to(torch.int32)
+    # Share identical indices across each pack so the shared-KV fast path is exercised.
+    base_idx = idx[0::rows_per_req].repeat_interleave(rows_per_req, dim=0)
+    idx.copy_(base_idx)
+    # Inject an all-invalid row, a single-token row, a divergent tile, and a mixed-request pack.
+    idx[0].fill_(-1)
+    idx[1].fill_(-1)
+    idx[1, -1] = int(seq[1]) - 1
+    idx[rows_per_req + 1, 0] = (idx[rows_per_req, 0] + 1) % int(seq[rows_per_req + 1])
+    row_req[-1] = 1 - row_req[-2]
+    out = qsa_fp4_sparse_decode(
+        q, kc, vc, ks, vs, req_to_token, row_req, idx, seq, D**-0.5, rows_per_req=rows_per_req
+    )
+    ref_single = qsa_fp4_sparse_decode(
+        q, kc, vc, ks, vs, req_to_token, row_req, idx, seq, D**-0.5, rows_per_req=1
+    )
+    assert torch.isfinite(out).all()
+    assert torch.equal(out[0], torch.zeros_like(out[0]))
+    row_err = (out.float() - ref_single.float()).abs().amax(dim=(1, 2))
+    row_scale = ref_single.float().abs().amax(dim=(1, 2)).clamp_min(1e-3)
+    assert (row_err / row_scale).max() < 2e-2
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
