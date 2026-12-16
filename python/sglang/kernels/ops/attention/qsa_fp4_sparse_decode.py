@@ -4,15 +4,26 @@
 Each query row attends to the positions in its row of ``topk_indices`` (logical,
 block-expanded; out-of-range or negative entries are skipped). K/V are read from
 the FP4 pool through ``req_to_token`` and dequantized in registers, so no BF16
-copy of the selected rows is materialized. Split-K over the selected positions
-with an online softmax; a second kernel merges the splits.
+copy of the selected rows is materialized.
+
+At small row counts (or in batch-invariant mode), splits ``topk`` across CTAs
+and merges partials in a second kernel. At higher row counts (``rows >= 16``),
+scales ``num_splits`` down to ~6 CTAs/SM and switches to a zero-scratch
+single-pass path once ``rows * heads_kv >= 6 * num_sms`` (FP4, BF16, and HND).
 """
 
 from __future__ import annotations
 
+from functools import lru_cache
+
 import torch
 import triton
 import triton.language as tl
+
+
+@lru_cache(maxsize=16)
+def _device_sm_count(device_index: int) -> int:
+    return int(torch.cuda.get_device_properties(device_index).multi_processor_count)
 
 
 # (positions per split, positions per inner step); measured on RTX PRO 6000 at
@@ -20,6 +31,12 @@ import triton.language as tl
 # Each split rounds its probabilities to BF16, so batch-invariant mode keeps one tiling.
 def _tiling(rows: int, fp4: bool, batch_invariant: bool) -> tuple[int, int]:
     return (64, 64) if fp4 and rows >= 8 and not batch_invariant else (32, 32)
+
+
+def _adaptive_num_splits(rows: int, heads_kv: int, num_tiles: int, num_sms: int) -> int:
+    if num_tiles <= 1:
+        return 1
+    return min(num_tiles, triton.cdiv(max(1, 6 * num_sms), max(1, rows * heads_kv)))
 
 
 @triton.jit
@@ -94,7 +111,7 @@ def _qsa_fp4_split_kernel(
     FP4: tl.constexpr,
     PAGE: tl.constexpr,
 ):
-    row = tl.program_id(0)
+    row = tl.program_id(0).to(tl.int64)
     kvh = tl.program_id(1)
     split = tl.program_id(2)
     heads_q: tl.constexpr = HEADS_KV * GROUP
@@ -149,13 +166,143 @@ def _qsa_fp4_split_kernel(
         m_i = m_new
 
     head = kvh * GROUP + g
-    base = (row * heads_q + head).to(tl.int64) * num_splits + split
+    base = (row * heads_q + head) * num_splits + split
     keep = g < GROUP
     tl.store(M_OUT + base, m_i, mask=keep)
     tl.store(L_OUT + base, l_i, mask=keep)
     out_rows = ACC_OUT + base[:, None] * D
     tl.store(out_rows + 2 * half[None, :], acc_even, mask=keep[:, None])
     tl.store(out_rows + 2 * half[None, :] + 1, acc_odd, mask=keep[:, None])
+
+
+@triton.jit
+def _qsa_tile_update(
+    q_even,
+    q_odd,
+    k_lo,
+    k_hi,
+    v_lo,
+    v_hi,
+    valid_mask,
+    scale,
+    m_i,
+    l_i,
+    acc_even,
+    acc_odd,
+):
+    s = tl.dot(q_even, tl.trans(k_lo)) + tl.dot(q_odd, tl.trans(k_hi))
+    s = tl.where(valid_mask, s * scale, float("-inf"))
+    # Per-tile-max FP32 merge keeps split-K BF16 probability rounding exact.
+    m_tile = tl.max(s, axis=1)
+    m_tile_safe = tl.where(m_tile == float("-inf"), 0.0, m_tile)
+    p_f32 = tl.exp(s - m_tile_safe[:, None])
+    pb = p_f32.to(tl.bfloat16)
+    l_tile = tl.sum(p_f32, axis=1)
+    pv_even = tl.dot(pb, v_lo)
+    pv_odd = tl.dot(pb, v_hi)
+    m_new = tl.maximum(m_i, m_tile)
+    m_new_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+    alpha = tl.exp(m_i - m_new_safe)
+    beta = tl.where(m_tile == float("-inf"), 0.0, tl.exp(m_tile - m_new_safe))
+    l_new = l_i * alpha + l_tile * beta
+    acc_even_new = acc_even * alpha[:, None] + pv_even * beta[:, None]
+    acc_odd_new = acc_odd * alpha[:, None] + pv_odd * beta[:, None]
+    return m_new, l_new, acc_even_new, acc_odd_new
+
+
+@triton.jit
+def _qsa_fp4_high_batch_kernel(
+    Q,
+    KC,
+    VC,
+    KS,
+    VS,
+    REQ_TO_TOKEN,
+    ROW_REQ,
+    IDX,
+    SEQ_LENS,
+    M_OUT,
+    L_OUT,
+    ACC_OUT,
+    OUT,
+    scale,
+    stride_q_row,
+    stride_out_row,
+    req_stride,
+    idx_stride,
+    topk,
+    num_tiles,
+    num_splits,
+    HEADS_KV: tl.constexpr,
+    GROUP: tl.constexpr,
+    GROUP_PAD: tl.constexpr,
+    D: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    FP4: tl.constexpr,
+    PAGE: tl.constexpr,
+    SINGLE_PASS: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    kvh = tl.program_id(1)
+    split = 0 if SINGLE_PASS else tl.program_id(2)
+    heads_q: tl.constexpr = HEADS_KV * GROUP
+    HALF: tl.constexpr = D // 2
+    g = tl.arange(0, GROUP_PAD)
+    half = tl.arange(0, HALF)
+    q_rows = Q + row * stride_q_row + (kvh * GROUP + g)[:, None] * D
+    gmask = (g < GROUP)[:, None]
+    q_even = tl.load(q_rows + 2 * half[None, :], mask=gmask, other=0.0)
+    q_odd = tl.load(q_rows + 2 * half[None, :] + 1, mask=gmask, other=0.0)
+    length = tl.load(SEQ_LENS + row)
+    req = tl.load(ROW_REQ + row).to(tl.int64)
+
+    m_i = tl.full((GROUP_PAD,), float("-inf"), tl.float32)
+    l_i = tl.zeros((GROUP_PAD,), tl.float32)
+    acc_even = tl.zeros((GROUP_PAD, HALF), tl.float32)
+    acc_odd = tl.zeros((GROUP_PAD, HALF), tl.float32)
+    tile_start = 0 if SINGLE_PASS else (split * num_tiles) // num_splits
+    tile_end = num_tiles if SINGLE_PASS else ((split + 1) * num_tiles) // num_splits
+    for tile_idx in range(tile_start, tile_end):
+        cols = tile_idx * BLOCK_N + tl.arange(0, BLOCK_N)
+        pos = tl.load(IDX + row * idx_stride + cols, mask=cols < topk, other=-1)
+        valid = (pos >= 0) & (pos < length)
+        if tl.max(valid.to(tl.int32), axis=0) != 0:
+            slot = tl.load(
+                REQ_TO_TOKEN + req * req_stride + tl.where(valid, pos, 0),
+                mask=valid,
+                other=0,
+            ).to(tl.int64)
+            if PAGE == 0:
+                kv_row = slot * HEADS_KV + kvh
+            else:
+                kv_row = ((slot // PAGE) * HEADS_KV + kvh) * PAGE + slot % PAGE
+            if FP4:
+                k_lo, k_hi = _load_fp4_rows(KC, KS, kv_row, valid, HALF)
+                v_lo, v_hi = _load_fp4_rows(VC, VS, kv_row, valid, HALF)
+            else:
+                k_lo, k_hi = _load_bf16_rows(KC, kv_row, valid, HALF)
+                v_lo, v_hi = _load_bf16_rows(VC, kv_row, valid, HALF)
+            m_i, l_i, acc_even, acc_odd = _qsa_tile_update(
+                q_even, q_odd, k_lo, k_hi, v_lo, v_hi, valid[None, :], scale, m_i, l_i, acc_even, acc_odd
+            )
+
+    keep = g < GROUP
+    if SINGLE_PASS:
+        denom = tl.where(l_i > 0.0, l_i, 1.0)
+        out_even = (acc_even / denom[:, None]).to(OUT.dtype.element_ty)
+        out_odd = (acc_odd / denom[:, None]).to(OUT.dtype.element_ty)
+        out_full = tl.interleave(out_even, out_odd)
+        dims = tl.arange(0, D)
+        out_rows = OUT + row * stride_out_row + (kvh * GROUP + g)[:, None] * D
+        tl.store(out_rows + dims[None, :], out_full, mask=keep[:, None])
+    else:
+        head = kvh * GROUP + g
+        base = (row * heads_q + head) * num_splits + split
+        tl.store(M_OUT + base, m_i, mask=keep)
+        tl.store(L_OUT + base, l_i, mask=keep)
+        out_rows = ACC_OUT + base[:, None] * D
+        tl.store(out_rows + 2 * half[None, :], acc_even, mask=keep[:, None])
+        tl.store(out_rows + 2 * half[None, :] + 1, acc_odd, mask=keep[:, None])
 
 
 @triton.jit
@@ -216,8 +363,58 @@ def qsa_fp4_sparse_decode(
     page = k_codes.shape[2] if hnd else 0
     group = heads_q // heads_kv
     topk = topk_indices.shape[1]
-    chunk, block_n = _tiling(rows, fp4, batch_invariant)
-    num_splits = triton.cdiv(topk, chunk)
+    if topk == 0:
+        return torch.zeros_like(q)
+    out = torch.empty_like(q)
+    if rows == 0:
+        return out
+
+    group_pad = max(16, triton.next_power_of_2(group))
+    use_high_batch = rows >= 16 and not batch_invariant
+    if use_high_batch:
+        block_n = 64 if fp4 else 32
+        num_sms = _device_sm_count(q.device.index if q.device.index is not None else 0)
+        num_tiles = triton.cdiv(topk, block_n)
+        num_splits = _adaptive_num_splits(rows, heads_kv, num_tiles, num_sms)
+        if num_splits == 1:
+            _qsa_fp4_high_batch_kernel[(rows, heads_kv)](
+                q,
+                k_codes,
+                v_codes,
+                k_scales if fp4 else k_codes,
+                v_scales if fp4 else v_codes,
+                req_to_token,
+                row_requests,
+                topk_indices,
+                seq_lens,
+                out,
+                out,
+                out,
+                out,
+                scale,
+                q.stride(0),
+                out.stride(0),
+                req_to_token.stride(0),
+                topk_indices.stride(0),
+                topk,
+                num_tiles,
+                1,
+                HEADS_KV=heads_kv,
+                GROUP=group,
+                GROUP_PAD=group_pad,
+                D=dim,
+                BLOCK_N=block_n,
+                FP4=fp4,
+                PAGE=page,
+                SINGLE_PASS=True,
+                num_warps=4,
+                num_stages=1,
+            )
+            return out
+    else:
+        chunk, block_n = _tiling(rows, fp4, batch_invariant)
+        num_splits = triton.cdiv(topk, chunk)
+
     m = torch.empty(
         (rows * heads_q * num_splits,), dtype=torch.float32, device=q.device
     )
@@ -225,38 +422,70 @@ def qsa_fp4_sparse_decode(
     acc = torch.empty(
         (rows * heads_q * num_splits, dim), dtype=torch.float32, device=q.device
     )
-    out = torch.empty_like(q)
-    if rows == 0:
-        return out
-    _qsa_fp4_split_kernel[(rows, heads_kv, num_splits)](
-        q,
-        k_codes,
-        v_codes,
-        k_scales if fp4 else k_codes,
-        v_scales if fp4 else v_codes,
-        req_to_token,
-        row_requests,
-        topk_indices,
-        seq_lens,
-        m,
-        l,
-        acc,
-        scale,
-        q.stride(0),
-        req_to_token.stride(0),
-        topk_indices.stride(0),
-        topk,
-        num_splits,
-        HEADS_KV=heads_kv,
-        GROUP=group,
-        GROUP_PAD=max(16, triton.next_power_of_2(group)),
-        D=dim,
-        CHUNK=chunk,
-        BLOCK_N=block_n,
-        FP4=fp4,
-        PAGE=page,
-        num_warps=4,
-    )
+    if use_high_batch:
+        _qsa_fp4_high_batch_kernel[(rows, heads_kv, num_splits)](
+            q,
+            k_codes,
+            v_codes,
+            k_scales if fp4 else k_codes,
+            v_scales if fp4 else v_codes,
+            req_to_token,
+            row_requests,
+            topk_indices,
+            seq_lens,
+            m,
+            l,
+            acc,
+            out,
+            scale,
+            q.stride(0),
+            out.stride(0),
+            req_to_token.stride(0),
+            topk_indices.stride(0),
+            topk,
+            num_tiles,
+            num_splits,
+            HEADS_KV=heads_kv,
+            GROUP=group,
+            GROUP_PAD=group_pad,
+            D=dim,
+            BLOCK_N=block_n,
+            FP4=fp4,
+            PAGE=page,
+            SINGLE_PASS=False,
+            num_warps=4,
+            num_stages=1,
+        )
+    else:
+        _qsa_fp4_split_kernel[(rows, heads_kv, num_splits)](
+            q,
+            k_codes,
+            v_codes,
+            k_scales if fp4 else k_codes,
+            v_scales if fp4 else v_codes,
+            req_to_token,
+            row_requests,
+            topk_indices,
+            seq_lens,
+            m,
+            l,
+            acc,
+            scale,
+            q.stride(0),
+            req_to_token.stride(0),
+            topk_indices.stride(0),
+            topk,
+            num_splits,
+            HEADS_KV=heads_kv,
+            GROUP=group,
+            GROUP_PAD=group_pad,
+            D=dim,
+            CHUNK=chunk,
+            BLOCK_N=block_n,
+            FP4=fp4,
+            PAGE=page,
+            num_warps=4,
+        )
     _qsa_fp4_merge_kernel[(rows * heads_q,)](
         m,
         l,

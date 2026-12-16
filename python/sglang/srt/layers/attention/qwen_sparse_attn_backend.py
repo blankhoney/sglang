@@ -2613,9 +2613,10 @@ class QwenSparseAttnBackend(AttentionBackend):
         topk_indices = topk_indices.to(torch.int32).contiguous()
         if (
             _sm120_fp4_sparse_decode()
-            # One request's rows (a decode token or its verify tokens); larger
-            # batches keep the shared paths below.
-            and q.shape[0] <= sm120_qwen_request_rows()
+            # Keep the positive eligibility gate; FP4 pools scale across batches
+            # via adaptive split-K / single-pass while BF16 pools keep the row cap.
+            and sm120_qwen_request_rows() > 0
+            and (kv_scales is not None or q.shape[0] <= sm120_qwen_request_rows())
             and q.dtype == torch.bfloat16
             # FP4 pools are token-major; a BF16 pool may also be HND [pages, heads, page, D].
             and (k_buffer.dim() == 3 or (kv_scales is None and k_buffer.dim() == 4))

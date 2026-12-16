@@ -55,7 +55,7 @@ def _setup(rows, seed):
     idx = torch.full((rows, TOPK), -1, dtype=torch.int32, device="cuda")
     for r in range(rows):
         # Rows keep a shrinking valid prefix, and the last entry of row 0 is past its length.
-        n = min(TOPK - 3 * r, int(seq[r]))
+        n = min(TOPK - 3 * (r % 64), int(seq[r]))
         idx[r, :n] = torch.sort(
             torch.randperm(int(seq[r]), device="cuda", generator=gen)[:n]
         )[0].to(torch.int32)
@@ -136,6 +136,57 @@ def test_qsa_sparse_decode_cuda_graph():
     with torch.cuda.graph(g):
         captured = qsa_fp4_sparse_decode(*args)
     g.replay()
+    assert torch.equal(captured, expected)
+
+
+
+@pytest.mark.parametrize("pool", ["fp4", "bf16", "bf16_hnd"])
+@pytest.mark.parametrize("rows", [16, 64, 256, 600, 1024])
+@torch.inference_mode()
+def test_qsa_high_batch_adaptive_and_single_pass(pool, rows):
+    q, (kc, vc), (ks, vs), req_to_token, row_req, seq, idx = _setup(rows, seed=rows + 17)
+    idx[0].fill_(-1)
+    idx[1].fill_(-1)
+    idx[1, -1] = int(seq[1]) - 1
+    kb, vb = dequantize_compressed_kv_fp4(kc, ks), dequantize_compressed_kv_fp4(vc, vs)
+    if pool == "fp4":
+        args = (q, kc, vc, ks, vs, req_to_token, row_req, idx, seq, D**-0.5)
+    else:
+        kp, vp = (_to_hnd(kb), _to_hnd(vb)) if pool == "bf16_hnd" else (kb, vb)
+        args = (q, kp, vp, None, None, req_to_token, row_req, idx, seq, D**-0.5)
+    out = qsa_fp4_sparse_decode(*args)
+    assert torch.isfinite(out).all()
+    assert torch.equal(out[0], torch.zeros_like(out[0]))
+    sample = sorted({1, 2, rows // 2, rows - 1})
+    ref = _reference(q[sample], kb, vb, req_to_token, row_req[sample], seq[sample], idx[sample])
+    assert (out[sample].float() - ref).abs().max() <= 6e-3 * ref.abs().max()
+    assert torch.equal(qsa_fp4_sparse_decode(*args), out)
+
+
+@torch.inference_mode()
+def test_qsa_fp4_batch_invariant_across_high_batch():
+    q, (kc, vc), (ks, vs), req_to_token, row_req, seq, idx = _setup(600, seed=19)
+    r4 = qsa_fp4_sparse_decode(
+        q[:4], kc, vc, ks, vs, req_to_token, row_req[:4], idx[:4], seq[:4], D**-0.5, batch_invariant=True
+    )
+    r600 = qsa_fp4_sparse_decode(
+        q, kc, vc, ks, vs, req_to_token, row_req, idx, seq, D**-0.5, batch_invariant=True
+    )
+    assert torch.equal(r4, r600[:4])
+
+
+@torch.inference_mode()
+def test_qsa_fp4_single_pass_cuda_graph_replay():
+    q, (kc, vc), (ks, vs), req_to_token, row_req, seq, idx = _setup(600, seed=29)
+    args = (q, kc, vc, ks, vs, req_to_token, row_req, idx, seq, D**-0.5)
+    _ = qsa_fp4_sparse_decode(*args)
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        captured = qsa_fp4_sparse_decode(*args)
+    q.mul_(0.5)
+    seq.clamp_max_(1024)
+    g.replay()
+    expected = qsa_fp4_sparse_decode(*args)
     assert torch.equal(captured, expected)
 
 
