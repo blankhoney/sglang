@@ -640,7 +640,7 @@ def test_decode_selection_equivalent():
     or torch.cuda.get_device_capability()[0] < 8,
     reason="CUDA SM80+ required for grouped TileLang QSA MQA decode",
 )
-@pytest.mark.parametrize("rows_per_request", [2, 3, 4, 8])
+@pytest.mark.parametrize("rows_per_request", [2, 3, 4, 8, 10, 12, 16])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float8_e4m3fn])
 def test_tilelang_qsa_mqa_decode_grouped_general_bit_exact(
     rows_per_request: int, dtype: torch.dtype
@@ -711,6 +711,28 @@ def test_tilelang_qsa_mqa_decode_grouped_general_bit_exact(
             ), (
                 f"bit mismatch on row {row} (rows_per_request={rows_per_request}, {dtype})"
             )
+
+
+def test_resolve_grouped_verify_rows_cpu():
+    from sglang.srt.layers.attention.qsa.mqa import _resolve_grouped_verify_rows
+
+    expected = {
+        1: 0,
+        2: 2,
+        3: 3,
+        4: 4,
+        5: 0,
+        6: 3,
+        8: 8,
+        10: 2,
+        12: 4,
+        16: 8,
+        24: 8,
+        32: 8,
+    }
+    for width, group in expected.items():
+        assert _resolve_grouped_verify_rows(width, 4, width * 10) == group
+    assert _resolve_grouped_verify_rows(12, 4, 25) == 0
 
 
 if __name__ == "__main__":

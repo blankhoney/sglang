@@ -37,6 +37,27 @@ except ImportError:
     HAS_TILELANG = False
 
 
+_PROVEN_GROUPED_VERIFY_DIVISORS = (8, 4, 3, 2)
+
+
+def _resolve_grouped_verify_rows(
+    rows_per_request: int, score_heads: int, total_rows: int
+) -> int:
+    """Pick the largest proven grouped verify tile in (8, 4, 3, 2) dividing
+    rows_per_request under fixed-stride verify [B * rows_per_request, ...],
+    keeping W=10 (5x2), W=12 (3x4), W=16 (2x8), W=24 (3x8), W=32 (4x8) request-local.
+    """
+    if rows_per_request < 2 or score_heads <= 0:
+        return 0
+    if total_rows < rows_per_request or total_rows % rows_per_request != 0:
+        return 0
+    col_cap = 128 if (score_heads % 8 == 0) else 64
+    for g in _PROVEN_GROUPED_VERIFY_DIVISORS:
+        if rows_per_request % g == 0 and g * score_heads <= col_cap:
+            return g
+    return 0
+
+
 def _validate_q(q: torch.Tensor) -> None:
     if q.ndim != 3 or q.shape[1] <= 0 or q.shape[2] <= 0:
         raise ValueError(f"QSA requires q [tokens, heads, head_dim], got {q.shape}")
@@ -812,13 +833,12 @@ def tilelang_qsa_mqa_decode(
     score_heads = query_heads if num_query_heads is None else num_query_heads
     dev_idx = torch.cuda.current_device() if q.device.index is None else q.device.index
     cap = _cuda_device_capability(dev_idx) if (q.is_cuda and not is_hip()) else (0, 0)
+    grouped_rows = _resolve_grouped_verify_rows(
+        rows_per_request, score_heads, q.shape[0]
+    )
     use_grouped = (
-        rows_per_request in (2, 3, 4, 8)
-        and q.shape[0] >= rows_per_request
-        and q.shape[0] % rows_per_request == 0
+        grouped_rows > 0
         and 0 < score_heads <= query_heads
-        # Keep Q, K, and any FP32 staging within 48 KiB per CTA.
-        and rows_per_request * score_heads <= (128 if score_heads % 8 == 0 else 64)
         and head_dim <= 128
         and head_dim % 32 == 0
         and 0 < page_size <= 64
@@ -845,8 +865,8 @@ def tilelang_qsa_mqa_decode(
     # The gfx95 launch ignores ctas_per_row (groups_per_cta sets the grid); fixed so it
     # does not multiply the kernel specializations.
     if use_grouped:
-        ctas = _decode_ctas_per_row(q.shape[0] // rows_per_request, q.device)
-        launch_kwargs = dict(group_rows=rows_per_request, score_heads=score_heads)
+        ctas = _decode_ctas_per_row(q.shape[0] // grouped_rows, q.device)
+        launch_kwargs = dict(group_rows=grouped_rows, score_heads=score_heads)
     else:
         ctas = 1 if gfx95_launch else _decode_ctas_per_row(q.shape[0], q.device)
         launch_kwargs = gfx95_launch
