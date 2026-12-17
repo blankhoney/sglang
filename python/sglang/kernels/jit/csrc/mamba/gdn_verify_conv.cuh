@@ -1,5 +1,5 @@
 /// \file gdn_verify_conv.cuh
-/// \brief GDN target verify: width-4 causal conv + SiLU over each request's kS (3, 4, or 8) draft
+/// \brief GDN target verify: width-4 causal conv + SiLU over each request's kS (3,4,5,6,8,10,12,16) draft
 ///        tokens, deduplicated conv window and all-accepted state (bit-identical to Triton).
 
 #include <sgl_kernel/tensor.h>
@@ -66,7 +66,9 @@ SGL_DEVICE uint32_t silu(const float acc) {
 
 template <bool kUsePDL, int kS>
 __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ Params p) {
-  static_assert(kS == 3 || kS == 4 || kS == 8, "kS must be 3, 4, or 8");
+  static_assert(
+      kS == 3 || kS == 4 || kS == 5 || kS == 6 || kS == 8 || kS == 10 || kS == 12 || kS == 16,
+      "kS must be 3, 4, 5, 6, 8, 10, 12, or 16");
   const int c = blockIdx.x * kThreads + threadIdx.x;
   const int64_t n = blockIdx.y;
   if (c >= p.pairs) return;
@@ -135,12 +137,17 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
   for (int t = 0; t < kS; ++t)
     p.out[(n * kS + t) * p.s_out + c] = pack(o[0][t], o[1][t]);
   // Window entries of channel 2c, then 2c+1: state[1..2], then the kS inputs.
-  if constexpr (kS == 3) {
+  if constexpr (kS % 2 == 1) {
+    constexpr int kHalf = (kS - 1) / 2;
     wdst[0] = (s[0] >> 16) | (s[1] << 16);
-    wdst[1] = (x[0] & 0xffffu) | (x[1] << 16);
-    wdst[2] = (x[2] & 0xffffu) | (s[2] << 16);
-    wdst[3] = (s[2] >> 16) | (x[0] & 0xffff0000u);
-    wdst[4] = (x[1] >> 16) | (x[2] & 0xffff0000u);
+#pragma unroll
+    for (int i = 0; i < kHalf; ++i)
+      wdst[1 + i] = (x[2 * i] & 0xffffu) | (x[2 * i + 1] << 16);
+    wdst[1 + kHalf] = (x[kS - 1] & 0xffffu) | ((s[2] & 0xffffu) << 16);
+    wdst[2 + kHalf] = (s[2] >> 16) | (x[0] & 0xffff0000u);
+#pragma unroll
+    for (int i = 0; i < kHalf; ++i)
+      wdst[3 + kHalf + i] = (x[2 * i + 1] >> 16) | (x[2 * i + 2] & 0xffff0000u);
   } else {
     constexpr int kWinPairs = (kS + 2) / 2;
     wdst[0] = (s[0] >> 16) | (s[1] << 16);
@@ -163,7 +170,7 @@ __global__ void __launch_bounds__(kThreads) conv_kernel(const __grid_constant__ 
 
 /// \brief Host launcher: one thread per bf16 channel pair, one grid row per request.
 /// \tparam kUsePDL Launch with programmatic dependent launch.
-/// \tparam kS Draft tokens per request (3, 4, or 8).
+/// \tparam kS Draft tokens per request (3, 4, 5, 6, 8, 10, 12, or 16).
 template <bool kUsePDL, int kS, typename... Cursor>
 struct GdnVerifyConv {
   static void

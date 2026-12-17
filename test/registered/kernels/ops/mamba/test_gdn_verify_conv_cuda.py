@@ -90,7 +90,7 @@ def _bits(t):
 )
 class TestGdnVerifyConvCuda(CustomTestCase):
     def test_matches_triton_conv(self):
-        for draft in (3, 4, 8):
+        for draft in (3, 4, 5, 6, 8, 10, 12, 16):
             for dim in (8192, 1288):
                 for index_dtype in (torch.int32, torch.int64):
                     for rows in (1, 5, 13):
@@ -116,7 +116,7 @@ class TestGdnVerifyConvCuda(CustomTestCase):
                             )
 
     def test_pad_rows_are_left_alone(self):
-        for draft in (3, 4, 8):
+        for draft in (3, 4, 5, 6, 8, 10, 12, 16):
             with self.subTest(draft=draft):
                 case = _case(7, 1288, 6, torch.int64, draft=draft, pad_row=2)
                 triton_case, cuda_case = _clone(case), _clone(case)
@@ -141,7 +141,7 @@ class TestGdnVerifyConvCuda(CustomTestCase):
                 self.assertFalse(cuda_case["window"][2].any().item())
 
     def test_cuda_graph_replay(self):
-        for draft in (3, 4, 8):
+        for draft in (3, 4, 5, 6, 8, 10, 12, 16):
             with self.subTest(draft=draft):
                 case = _case(3, 8192, 9, torch.int32, draft=draft)
                 eager_case = _clone(case)
@@ -166,7 +166,7 @@ class TestGdnVerifyConvCuda(CustomTestCase):
                 )
 
     def test_layout_gate(self):
-        for draft in (3, 4, 8):
+        for draft in (3, 4, 5, 6, 8, 10, 12, 16):
             with self.subTest(draft=draft):
                 case = _case(0, 1288, 4, torch.int32, draft=draft)
                 view = _window_view(case["window"], draft=draft)
@@ -194,7 +194,7 @@ class TestGdnVerifyConvCuda(CustomTestCase):
                 self.assertTrue(ok())
                 self.assertFalse(ok(bias=case["weight"][:, 0]))
                 self.assertFalse(ok(activation=None))
-                self.assertFalse(ok(draft_token_num=5))
+                self.assertFalse(ok(draft_token_num=7))
                 self.assertFalse(ok(retrieve_next_token=case["window_indices"]))
                 self.assertFalse(ok(weight=case["weight"].float()))
                 self.assertIsNone(
@@ -216,7 +216,7 @@ class TestGdnVerifyConvCuda(CustomTestCase):
         from sglang.srt.mem_cache.memory_pool import MambaPool
 
         batch, dim, layers = 16, 1288, 2
-        for draft in (3, 4, 8):
+        for draft in (3, 4, 5, 6, 8, 10, 12, 16):
             with self.subTest(draft=draft):
                 gen = torch.Generator(device=DEVICE).manual_seed(11 + draft)
                 x = torch.randn(
@@ -465,15 +465,17 @@ class TestGdnVerifyConvBitPackingCpu(CustomTestCase):
 
         def pack_window(s, x):
             first = pack(s[0] >> 16, s[1])
-            if len(x) == 3:
-                a, b, c = x
-                return [
-                    first,
-                    pack(a, b),
-                    pack(c, s[2]),
-                    pack(s[2] >> 16, a >> 16),
-                    pack(b >> 16, c >> 16),
-                ]
+            if len(x) % 2 == 1:
+                half = (len(x) - 1) // 2
+                return (
+                    [first]
+                    + [pack(x[2 * i], x[2 * i + 1]) for i in range(half)]
+                    + [pack(x[-1], s[2]), pack(s[2] >> 16, x[0] >> 16)]
+                    + [
+                        pack(x[2 * i + 1] >> 16, x[2 * i + 2] >> 16)
+                        for i in range(half)
+                    ]
+                )
             pairs = list(zip(x[::2], x[1::2]))
             return (
                 [first]
@@ -483,7 +485,7 @@ class TestGdnVerifyConvBitPackingCpu(CustomTestCase):
             )
 
         rng = random.Random(0)
-        for draft in (3, 4, 8):
+        for draft in (3, 4, 5, 6, 7, 8, 10, 12, 16):
             slots = rng.sample(range(64), 64)
             state, ref, win, pending = {}, {}, {}, {}
             for step in range(32):

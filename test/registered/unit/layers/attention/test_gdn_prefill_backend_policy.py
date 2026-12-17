@@ -652,9 +652,9 @@ class TestGDNSM100VerifyFastPaths(CustomTestCase):
 
         with _on_sm100():
             self.assertTrue(uses())
-            self.assertTrue(uses(draft_token_num=3))
-            self.assertTrue(uses(draft_token_num=8))
-            self.assertFalse(uses(draft_token_num=5))
+            for draft in (3, 5, 6, 8, 10, 12, 16):
+                self.assertTrue(uses(draft_token_num=draft))
+            self.assertFalse(uses(draft_token_num=7))
             self.assertFalse(uses(draft_token_num=None))
             self.assertFalse(uses(state_dtype=torch.float32))
             self.assertFalse(uses(conv_dtype=torch.float32))

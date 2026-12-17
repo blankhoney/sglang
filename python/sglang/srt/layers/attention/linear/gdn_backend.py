@@ -658,7 +658,7 @@ class GDNKernelDispatcher:
 
 
 # The CUDA verify conv is measured and prewarmed with this many draft tokens.
-_CUDA_VERIFY_CONV_DRAFT_TOKENS = (3, 4, 8)
+_CUDA_VERIFY_CONV_DRAFT_TOKENS = (3, 4, 5, 6, 8, 10, 12, 16)
 
 
 def _uses_cuda_verify_conv(

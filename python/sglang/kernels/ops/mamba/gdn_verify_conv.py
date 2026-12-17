@@ -1,4 +1,4 @@
-"""CUDA causal conv1d for GDN target-verify draft windows (width 4, SiLU, 3, 4, or 8 tokens)."""
+"""CUDA causal conv1d for GDN target-verify draft windows (width 4, SiLU, 3..16 tokens)."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ from sglang.kernels.jit.utils import (
 if TYPE_CHECKING:
     from tvm_ffi.module import Module
 
-_SUPPORTED_DRAFT_TOKENS = (3, 4, 8)
+_SUPPORTED_DRAFT_TOKENS = (3, 4, 5, 6, 8, 10, 12, 16)
 _WIDTH = 4
 _INDEX_DTYPES = (torch.int32, torch.int64)
 
