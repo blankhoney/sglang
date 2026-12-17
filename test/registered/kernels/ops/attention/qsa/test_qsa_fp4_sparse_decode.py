@@ -220,5 +220,46 @@ def test_qsa_fp4_packed_verify_rows_exact(rows_per_req):
     assert (row_err / row_scale).max() < 2e-2
 
 
+def test_qsa_fp4_resolve_pack4_splits_cpu():
+    from sglang.kernels.ops.attention.qsa_fp4_sparse_decode import _resolve_pack4_splits
+
+    # Below min_auto_rows (240) or already saturating single-pass pack4 -> 0.
+    assert _resolve_pack4_splits(120, 2, 33, 188) == 0
+    assert _resolve_pack4_splits(240, 2, 33, 188) >= 2
+    assert _resolve_pack4_splits(480, 2, 33, 188) >= 2
+    assert _resolve_pack4_splits(1536, 2, 33, 188) == 0
+    assert _resolve_pack4_splits(240, 2, 1, 188) == 0
+
+
+@pytest.mark.parametrize("rows,rows_per_req", [(240, 8), (320, 16), (480, 8), (240, 10)])
+@torch.inference_mode()
+def test_qsa_fp4_pack4_splitk_exact_and_cuda_graph(rows, rows_per_req):
+    q, (kc, vc), (ks, vs), req_to_token, _, seq, idx = _setup(rows, seed=70 + rows + rows_per_req)
+    row_req = ((torch.arange(rows, device="cuda") // rows_per_req) % 2).to(torch.int32)
+    base_idx = idx[0::rows_per_req].repeat_interleave(rows_per_req, dim=0)
+    idx.copy_(base_idx)
+    idx[0].fill_(-1)
+    idx[5, 0] = (idx[4, 0] + 1) % int(seq[5])
+    row_req[-1] = 1 - row_req[-2]
+    out = qsa_fp4_sparse_decode(
+        q, kc, vc, ks, vs, req_to_token, row_req, idx, seq, D**-0.5, rows_per_req=rows_per_req
+    )
+    ref = qsa_fp4_sparse_decode(
+        q, kc, vc, ks, vs, req_to_token, row_req, idx, seq, D**-0.5, rows_per_req=1
+    )
+    assert torch.isfinite(out).all()
+    assert torch.equal(out[0], torch.zeros_like(out[0]))
+    row_err = (out.float() - ref.float()).abs().amax(dim=(1, 2))
+    row_scale = ref.float().abs().amax(dim=(1, 2)).clamp_min(1e-3)
+    assert (row_err / row_scale).max() < 2e-2
+    g = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(g):
+        captured = qsa_fp4_sparse_decode(
+            q, kc, vc, ks, vs, req_to_token, row_req, idx, seq, D**-0.5, rows_per_req=rows_per_req
+        )
+    g.replay()
+    assert torch.equal(captured, out)
+
+
 if __name__ == "__main__":
     sys.exit(pytest.main([__file__, "-v"]))
